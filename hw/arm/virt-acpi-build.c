@@ -715,7 +715,7 @@ static void nvidia_dev_unassigned_mmio64(PCIBus *bus, PCIDevice *dev,
         return;
     }
 
-    ncfg->rsize = base >= limit ? 0x100000 : limit - base + 1;
+    ncfg->rsize = base >= limit ? 0x0 : limit - base + 1;
     ncfg->search_mmio64 = true;
     nvidia_get_bridge_window(bus, ncfg);
 
