@@ -152,6 +152,16 @@ typedef struct {
     uint64_t flags;
 } PhysBAR;
 
+/* Host range of the prefetchable BARs of each GB200/GB300 GPU */
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} NvGpuSpan;
+
+#define NVIDIA_MAX_GPUS 16
+static NvGpuSpan nvidia_gpu_span[NVIDIA_MAX_GPUS];
+static int nvidia_gpu_count;
+
 typedef struct {
     uint64_t wbase;
     uint64_t wlimit;
@@ -226,92 +236,138 @@ static void nvidia_update_bridge_window(PCIBus *bus, uint64_t base,
                                  4);
 }
 
+/* Start of the closest GPU span above span_end, UINT64_MAX if there is none */
+static uint64_t nvidia_next_gpu_start(uint64_t span_end)
+{
+    uint64_t next = UINT64_MAX;
+
+    for (int i = 0; i < nvidia_gpu_count; i++) {
+        if (nvidia_gpu_span[i].start > span_end) {
+            next = MIN(next, nvidia_gpu_span[i].start);
+        }
+    }
+
+    return next;
+}
+
+/* Would BAR idx at addr overlap another BAR of the same GPU */
+static bool nvidia_bar_overlaps(PCIDevice *dev, PhysBAR *pbar, int idx,
+                                uint64_t addr)
+{
+    for (int i = 0; i < PCI_ROM_SLOT; i++) {
+        if (i != idx && (pbar[i].flags & IORESOURCE_PREFETCH) &&
+            ranges_overlap(addr, dev->io_regions[idx].size,
+                           pbar[i].addr, dev->io_regions[i].size)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * On GB200 and GB300 the GPU BAR2 (region 4 and 5) is not used on the host,
+ * where it is only 32M, but the VM uses it with the same size as BAR1
+ * (region 2 and 3). It emulates the C2C cache coherent address space and the
+ * guest driver uses it as a real BAR. BAR0 and BAR1 keep GPA=HPA, BAR2 has
+ * no host address to follow, so it gets an address assigned. The address
+ * must not overlap the other BARs of its GPU and must end before the next
+ * GPU span.
+ */
 static void fix_pci_bar_GB200_nvidia(PCIDevice *dev, PhysBAR *pbars)
 {
-    PhysBAR *pbar = pbars;
-    bool overlap;
+    uint64_t start = UINT64_MAX;
+    uint64_t end = 0;
+    uint64_t next, addr, size;
     int idx;
 
-    for (idx = PCI_ROM_SLOT - 1 ; idx >= 0; idx--) {
-        if (!(pbar[idx].flags & IORESOURCE_PREFETCH)) {
+    for (idx = 0; idx < PCI_ROM_SLOT; idx++) {
+        if (pbars[idx].flags & IORESOURCE_PREFETCH) {
+            start = MIN(start, pbars[idx].addr);
+            end = MAX(end, pbars[idx].end);
+        }
+    }
+
+    next = nvidia_next_gpu_start(end);
+
+    for (idx = 0; idx < PCI_ROM_SLOT; idx++) {
+        size = dev->io_regions[idx].size;
+
+        /* The BARs the VM sees with the host size keep the host address */
+        if (!(pbars[idx].flags & IORESOURCE_PREFETCH) ||
+            size == pbars[idx].end - pbars[idx].addr + 1) {
             continue;
         }
 
-        pbar[idx].addr = QEMU_ALIGN_UP(pbars[idx].addr,
-                                       dev->io_regions[idx].size);
-        pbar[idx].end = pbar[idx].addr + dev->io_regions[idx].size - 1;
-    }
-
-    /*
-     * Make sure BAR1 gets GPA=HPA, adjust other two BARs
-     * accordingly to avoid region conflict.
-     */
-    overlap = true;
-    while (overlap) {
-        overlap = false;
-
-        for (idx = 0; idx <=  PCI_ROM_SLOT - 1; idx++) {
-            if (!(pbar[idx].flags & IORESOURCE_PREFETCH)) {
-                continue;
-            }
-
-            for (int j = 0; j < PCI_ROM_SLOT; j++) {
-                if (!(pbar[j].flags & IORESOURCE_PREFETCH) || idx == j) {
-                    continue;
-                }
-
-                if (ranges_overlap(pbar[idx].addr, dev->io_regions[idx].size,
-                                   pbar[j].addr, dev->io_regions[j].size)) {
-                    pbar[j].addr = QEMU_ALIGN_UP(pbar[idx].addr +
-                                                 dev->io_regions[idx].size,
-                                                 dev->io_regions[j].size);
-                    overlap = true;
-                }
-            }
+        addr = QEMU_ALIGN_UP(start, size);
+        while (addr + size <= next &&
+               nvidia_bar_overlaps(dev, pbars, idx, addr)) {
+            addr += size;
         }
+
+        if (addr + size > next) {
+            error_report("GPU BAR2 (region %d and %d) of %s does not fit "
+                         "before the next GPU (GPU at 0x%" PRIx64 "-0x%" PRIx64
+                         ", next GPU at 0x%" PRIx64 ")", idx, idx + 1,
+                         dev->name, start, end, next);
+            exit(EXIT_FAILURE);
+        }
+
+        pbars[idx].addr = addr;
+        pbars[idx].end = addr + size - 1;
     }
 }
 
-static void nvidia_dev_vfio(PCIBus *bus, PCIDevice *dev, void *opaque)
+/*
+ * Read the BARs the host assigned to a VFIO device, from sysfs. If that fails
+ * the device does not get GPA=HPA, warn and carry on without it.
+ */
+static bool nvidia_read_host_resources(PCIDevice *dev, PhysBAR *pbars)
 {
-    struct GPEXConfig *cfg = (struct GPEXConfig *)opaque;
-    PhysBAR *pbar, pbars[PCI_ROM_SLOT];
     char *tmp, *resources, line[128];
-    int idx, vendor_id, device_id;
+    PhysBAR *pbar = pbars;
     VFIOPCIDevice *vdev;
-    uint32_t laddr;
+    int idx = 0;
     FILE *fp;
 
     if (!object_dynamic_cast(OBJECT(dev), TYPE_VFIO_PCI)) {
-        return;
+        return false;
     }
 
     vdev = VFIO_PCI_DEVICE(dev);
     if (!vdev->vbasedev.sysfsdev) {
-        return;
+        return false;
     }
 
     tmp = g_strdup_printf("%s/resource", vdev->vbasedev.sysfsdev);
     resources = realpath(tmp, NULL);
-    g_free(tmp);
     if (!resources) {
-        return;
+        warn_report("%02x:%02x.%x: no GPA=HPA, cannot resolve %s: %s",
+                    pci_dev_bus_num(dev), PCI_SLOT(dev->devfn),
+                    PCI_FUNC(dev->devfn), tmp, strerror(errno));
+        g_free(tmp);
+        return false;
     }
+    g_free(tmp);
 
-    idx = 0;
-    pbar = pbars;
-    memset(pbar, 0, sizeof(pbars));
-
+    memset(pbars, 0, sizeof(*pbars) * PCI_ROM_SLOT);
     fp = fopen(resources, "r");
-    g_free(resources);
     if (!fp) {
-        return;
+        warn_report("%02x:%02x.%x: no GPA=HPA, cannot open %s: %s",
+                    pci_dev_bus_num(dev), PCI_SLOT(dev->devfn),
+                    PCI_FUNC(dev->devfn), resources, strerror(errno));
+        g_free(resources);
+        return false;
     }
 
     do {
         if (!fgets(line, sizeof(line), fp)) {
+            warn_report("%02x:%02x.%x: no GPA=HPA, cannot read %s",
+                        pci_dev_bus_num(dev), PCI_SLOT(dev->devfn),
+                        PCI_FUNC(dev->devfn), resources);
             fclose(fp);
-            return;
+            g_free(resources);
+            return false;
         }
         sscanf(line, "0x%lx 0x%lx 0x%lx\n", &pbar->addr,
                &pbar->end, &pbar->flags);
@@ -320,6 +376,20 @@ static void nvidia_dev_vfio(PCIBus *bus, PCIDevice *dev, void *opaque)
     } while (*line && idx < PCI_ROM_SLOT);
 
     fclose(fp);
+    g_free(resources);
+    return true;
+}
+
+static void nvidia_dev_vfio(PCIBus *bus, PCIDevice *dev, void *opaque)
+{
+    struct GPEXConfig *cfg = (struct GPEXConfig *)opaque;
+    PhysBAR *pbar, pbars[PCI_ROM_SLOT];
+    int idx, vendor_id, device_id;
+    uint32_t laddr;
+
+    if (!nvidia_read_host_resources(dev, pbars)) {
+        return;
+    }
 
     vendor_id = pci_get_word(dev->config + PCI_VENDOR_ID);
     device_id = pci_get_word(dev->config + PCI_DEVICE_ID);
@@ -351,6 +421,37 @@ static void nvidia_dev_vfio(PCIBus *bus, PCIDevice *dev, void *opaque)
         }
         cfg->preserve_config = true;
     }
+}
+
+/* Note where the host put the BARs of each GB200/GB300 GPU */
+static void nvidia_dev_gpu_span(PCIBus *bus, PCIDevice *dev, void *opaque)
+{
+    PhysBAR pbars[PCI_ROM_SLOT];
+    int idx, vendor_id, device_id;
+    NvGpuSpan *span;
+
+    vendor_id = pci_get_word(dev->config + PCI_VENDOR_ID);
+    device_id = pci_get_word(dev->config + PCI_DEVICE_ID);
+    if (vendor_id != 0x10de || (device_id != 0x2941 && device_id != 0x31c2) ||
+        nvidia_gpu_count >= NVIDIA_MAX_GPUS ||
+        !nvidia_read_host_resources(dev, pbars)) {
+        return;
+    }
+
+    span = &nvidia_gpu_span[nvidia_gpu_count++];
+    span->start = UINT64_MAX;
+    span->end = 0;
+    for (idx = 0; idx < PCI_ROM_SLOT; idx++) {
+        if (pbars[idx].flags & IORESOURCE_PREFETCH) {
+            span->start = MIN(span->start, pbars[idx].addr);
+            span->end = MAX(span->end, pbars[idx].end);
+        }
+    }
+}
+
+static void nvidia_bus_gpu_span(PCIBus *bus, void *opaque)
+{
+    pci_for_each_device_under_bus(bus, nvidia_dev_gpu_span, opaque);
 }
 
 static void nvidia_bus_vfio(PCIBus *bus, void *opaque)
@@ -737,6 +838,8 @@ static void nvidia_prepare_mmio64_identity(struct GPEXConfig *cfg)
     NVIDIACfg ncfg1, *ncfg = &ncfg1;
     PCIBus *bus = cfg->bus;
 
+    nvidia_gpu_count = 0;
+    pci_for_each_bus(bus, nvidia_bus_gpu_span, cfg);
     pci_for_each_bus(bus, nvidia_bus_vfio, cfg);
     if (!cfg->preserve_config) {
         return;
